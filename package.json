@@ -1,0 +1,1 @@
+{"description":"Conservative live crypto perpetuals paper-trading bot for predicted.gg, entered in make.fun's predicted-perps-week-01 bounty.","engines":{"node":">=22.18"},"license":"MIT","name":"steady-perp-trader","private":true,"scripts":{"bind:dry":"node bind.ts","once":"node bot.ts --once","start":"node bot.ts","test":"node --test"},"type":"module","version":"0.1.0"}
