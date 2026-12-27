@@ -7,11 +7,13 @@ import {
   atr,
   base32Lower,
   bindNonce,
+  buildBindOrder,
   clientOrderId,
   ema,
   isValidCommit8,
   liveGuard,
   momentum24h,
+  predictedApiKey,
   positionExit,
   riskGates,
   signal,
@@ -200,6 +202,65 @@ test("bind nonce: deterministic 40-char mf1: vector", () => {
   assert.throws(() => bindNonce("predicted-perps-week-01", "", "agent_test"));
 });
 
+test("bind order: defaults match the official starter exactly", () => {
+  const nonce = bindNonce("predicted-perps-week-01", "acct_test", "agent_test");
+  assert.deepEqual(buildBindOrder({}, nonce), {
+    client_order_id: nonce,
+    symbol: "BTC-USD",
+    asset_class: "crypto",
+    side: "buy",
+    type: "limit",
+    qty: "0.0001",
+    limit_price: "1",
+    time_in_force: "gtc",
+  });
+  // Env overrides still work for the non-price fields.
+  const custom = buildBindOrder(
+    { BIND_QTY: "0.001", BIND_LIMIT_PRICE: "2", BIND_TIME_IN_FORCE: "gtc" },
+    nonce
+  );
+  assert.equal(custom.qty, "0.001");
+  assert.equal(custom.limit_price, "2");
+});
+
+test("bind order: refuses a fillable BTC-USD limit unless explicitly allowed", () => {
+  const nonce = bindNonce("predicted-perps-week-01", "acct_test", "agent_test");
+  assert.throws(() => buildBindOrder({ BIND_LIMIT_PRICE: "1000" }, nonce), /never fill/);
+  assert.throws(() => buildBindOrder({ BIND_LIMIT_PRICE: "90000" }, nonce), /never fill/);
+  assert.equal(
+    buildBindOrder({ BIND_LIMIT_PRICE: "1000", BIND_ALLOW_HIGH_LIMIT: "1" }, nonce)
+      .limit_price,
+    "1000"
+  );
+  assert.throws(() => buildBindOrder({ BIND_LIMIT_PRICE: "0" }, nonce));
+  assert.throws(() => buildBindOrder({ BIND_QTY: "abc" }, nonce));
+  assert.throws(() => buildBindOrder({}, "not-a-nonce"));
+});
+
+test("api key env: PREDICTED_API_KEY with CT_API_KEY alias", () => {
+  assert.equal(predictedApiKey({ PREDICTED_API_KEY: "a" }), "a");
+  assert.equal(predictedApiKey({ CT_API_KEY: "b" }), "b");
+  assert.equal(predictedApiKey({ PREDICTED_API_KEY: "a", CT_API_KEY: "b" }), "a");
+  assert.equal(predictedApiKey({}), null);
+  assert.equal(
+    liveGuard({ LIVE: "1", CT_API_KEY: "k", COMMIT8: "0123abcd" }).live,
+    true
+  );
+});
+
+test("venue base URL defaults to api.predicted.gg", () => {
+  const env = { ...process.env };
+  delete env.PREDICTED_API_URL;
+  delete env.CT_API_URL;
+  delete env.PREDICTED_API_BASE;
+  const out = execFileSync(
+    process.execPath,
+    ["-e", "import('./lib/client.mjs').then((m) => console.log(m.VENUE_BASE))"],
+    { cwd: repoRoot, env, encoding: "utf8" }
+  );
+  assert.equal(out.trim(), "https://api.predicted.gg");
+});
+
 test("live guard: refuses without LIVE, key, or valid COMMIT8", () => {
   assert.equal(liveGuard({}).live, false);
   assert.equal(liveGuard({ LIVE: "1" }).live, false);
@@ -221,7 +282,7 @@ test("bot process refuses half-configured live mode without network", () => {
   try {
     execFileSync(process.execPath, [join(repoRoot, "bot.ts"), "--once"], {
       cwd: repoRoot,
-      env: { ...process.env, LIVE: "1", PREDICTED_API_KEY: "", COMMIT8: "" },
+      env: { ...process.env, LIVE: "1", PREDICTED_API_KEY: "", CT_API_KEY: "", COMMIT8: "" },
       encoding: "utf8",
     });
     assert.fail("bot should have exited non-zero");

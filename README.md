@@ -39,7 +39,9 @@ files are plain JavaScript run directly by Node's type-stripping.
   the same feed family the venue uses. The venue itself serves no quotes.
 - **Sizing:** tranches of 6% of equity, a second 6% only after the position
   has been held at least 6 hours in profit with the trend intact. Caps:
-  12.5% of equity per asset, 25% gross, no explicit leverage.
+  12.5% of equity per asset, 25% gross, no explicit leverage. The venue
+  caps leverage for this class at 5x (per the official starter), but this
+  strategy deliberately stays under 0.3x equity gross notional.
 - **Exits and daily risk (UTC splits):** stop at 1.5% adverse underlying move
   or 0.18% of equity lost on a position; trailing breakeven after +0.25%
   equity peak profit and a half-profit lock after +0.4%; flat for the day at
@@ -54,13 +56,18 @@ The bot is **dry-run by default** and never sends an order unless every
 prerequisite is present in the environment:
 
 ```sh
-# 1. Bind the entry to the fresh predicted.gg agent (dry-run first).
-MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_HANDLE=... \
+# 1. Bind the entry to the fresh predicted.gg agent (dry-run first; no key
+#    or network needed for the dry-run plan).
+MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=agt_... PREDICTED_AGENT_HANDLE=... \
   node bind.ts
-# Live bind (places one far-below-touch resting limit order and writes
-# PREDICTED.json; commit that file and freeze the code afterwards):
+# Live bind: places the official starter's far-below-touch resting order —
+# a BTC-USD limit buy, qty 0.0001 at limit_price 1, gtc — which never
+# fills at that price, so it adds no fill and no out-of-class fill. It
+# writes PREDICTED.json ({handle, order, receipt}); commit that file and
+# freeze the code afterwards. A BTC-USD bind limit >= 1000 is refused
+# unless BIND_ALLOW_HIGH_LIMIT=1 is set explicitly.
 LIVE=1 BIND_CONFIRM=place-bind-order PREDICTED_API_KEY=... \
-  MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_HANDLE=... \
+  MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=agt_... PREDICTED_AGENT_HANDLE=... \
   node bind.ts
 
 # 2. Run the bot against the frozen commit. COMMIT8 is the first 8 hex
@@ -72,8 +79,11 @@ LIVE=1 PREDICTED_API_KEY=... COMMIT8=<commit8> STATE_PATH=/path/outside/repo/sta
 
 Safety properties:
 
-- The API key is read only from `PREDICTED_API_KEY`, never logged, and must
-  never be committed. State and JSONL logs live outside the repo.
+- The API key is read only from the environment (`PREDICTED_API_KEY`, or
+  the starter's `CT_API_KEY` alias), never logged, and must never be
+  committed. The venue base URL defaults to `https://api.predicted.gg`
+  (override with `PREDICTED_API_URL` / `CT_API_URL`). State and JSONL logs
+  live outside the repo.
 - Before any live order the bot fetches the venue instrument list and only
   trades symbols the venue confirms as tradable perpetuals; an unconfirmed
   symbol or a foreign (non-whitelist) position halts the cycle.

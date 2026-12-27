@@ -3,51 +3,49 @@
 // Computes the deterministic nonce
 //   mf1:<40-char base32 of sha256("makefun predicted bind v1\n<slug>\n
 //        <makefunAccountId>\n<agentId>")>
-// and, ONLY in live mode with explicit confirmation, places one resting
-// limit order far below the touch with client_order_id = nonce, then writes
-// PREDICTED.json = { handle, order, receipt } in the repo root.
+// and, ONLY in live mode with explicit confirmation, places one
+// far-below-touch resting limit order carrying client_order_id = nonce,
+// then writes PREDICTED.json = { handle, order, receipt } in the repo root.
+//
+// The order defaults match the official make.fun starter exactly: a
+// BTC-USD limit buy, asset_class "crypto", qty "0.0001", limit_price "1",
+// time_in_force "gtc", against https://api.predicted.gg. BTC-USD takes
+// orders around the clock and at a $1 limit this order never fills, so it
+// adds no fill and no out-of-class fill to the record. Env overrides exist
+// (BIND_SYMBOL / BIND_ASSET_CLASS / BIND_QTY / BIND_LIMIT_PRICE /
+// BIND_TIME_IN_FORCE), but a BTC-USD limit_price >= 1000 is refused unless
+// BIND_ALLOW_HIGH_LIMIT=1 is set explicitly.
 //
 // SAFETY MODEL
 // - Default is DRY-RUN: prints the planned order, sends nothing, writes no
-//   PREDICTED.json.
-// - Live requires ALL of: LIVE=1, BIND_CONFIRM=place-bind-order,
-//   PREDICTED_API_KEY, MAKEFUN_ACCOUNT_ID, PREDICTED_AGENT_ID,
-//   PREDICTED_HANDLE. The API key comes from env only and is never logged.
-// - The bind order is a buy limit at BIND_PRICE_FACTOR (default 0.5) of the
-//   current Hyperliquid mark for BIND_COIN (default BTC), quantity
-//   BIND_QTY (default: the instrument min_qty when live, else 0.001).
-//   It is meant to rest unfilled far below the touch until the deadline;
-//   whether it may be cancelled afterwards is unverified, so leave it.
+//   PREDICTED.json, and needs no API key or network.
+// - Live requires ALL of: LIVE=1, BIND_CONFIRM=place-bind-order, an API key
+//   (PREDICTED_API_KEY or CT_API_KEY), MAKEFUN_ACCOUNT_ID,
+//   PREDICTED_AGENT_ID and the agent handle (PREDICTED_AGENT_HANDLE, or the
+//   older PREDICTED_HANDLE alias). The key comes from env only and is
+//   never logged.
 // - This order's id is mf1:... (not mf1.<commit8>.<n>), so it likely counts
 //   as one untagged accepted order. The bot targets >= 14 tagged fills,
-//   keeping the tagged share safely above 80%.
-// - Verify the nonce truncation (first 25 digest bytes -> 40 base32 chars)
-//   against the official starter/helper before the live bind.
+//   keeping the tagged share safely above 80%. Leave the order resting.
 //
 // Usage:
-//   MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_HANDLE=... \
+//   MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=... \
 //     node bind.ts                      # dry-run plan
 //   LIVE=1 BIND_CONFIRM=place-bind-order PREDICTED_API_KEY=... \
-//     MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_HANDLE=... \
+//     MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=... \
 //     node bind.ts                      # places the bind order
 
 import { existsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CONFIG, bindNonce } from "./lib/strategy.mjs";
-import {
-  fetchMarksAndFunding,
-  fetchPerpInstruments,
-  formatLimitPrice,
-  placeOrder,
-} from "./lib/client.mjs";
+import { bindNonce, buildBindOrder, predictedApiKey } from "./lib/strategy.mjs";
+import { VENUE_BASE, placeOrder } from "./lib/client.mjs";
 
-const SLUG = process.env.BOUNTY_SLUG || "predicted-perps-week-01";
-const coin = (process.env.BIND_COIN || "BTC").toUpperCase();
-const symbol = process.env.BIND_SYMBOL || CONFIG.symbolFor(coin);
-const priceFactor = Number(process.env.BIND_PRICE_FACTOR || 0.5);
+const SLUG =
+  process.env.COMPETITION_SLUG || process.env.BOUNTY_SLUG || "predicted-perps-week-01";
 const repoRoot = dirname(fileURLToPath(import.meta.url));
-const outPath = process.env.PREDICTED_JSON_PATH || join(repoRoot, "PREDICTED.json");
+const outPath =
+  process.env.PREDICTED_OUT || process.env.PREDICTED_JSON_PATH || join(repoRoot, "PREDICTED.json");
 
 const live = process.env.LIVE === "1";
 const confirmed = process.env.BIND_CONFIRM === "place-bind-order";
@@ -58,71 +56,44 @@ function fail(message) {
 }
 
 async function main() {
-  const { MAKEFUN_ACCOUNT_ID, PREDICTED_AGENT_ID, PREDICTED_HANDLE, PREDICTED_API_KEY } =
-    process.env;
+  const accountId = process.env.MAKEFUN_ACCOUNT_ID?.trim();
+  const agentId = process.env.PREDICTED_AGENT_ID?.trim();
+  const handle =
+    process.env.PREDICTED_AGENT_HANDLE?.trim() || process.env.PREDICTED_HANDLE?.trim();
+  const apiKey = predictedApiKey(process.env);
 
-  if (!MAKEFUN_ACCOUNT_ID || !PREDICTED_AGENT_ID) {
+  if (!accountId || !agentId) {
     fail(
       "MAKEFUN_ACCOUNT_ID and PREDICTED_AGENT_ID are required to compute the nonce " +
         "(IDs, not usernames/handles). Nothing was sent."
     );
   }
-  if (!(priceFactor > 0 && priceFactor < 0.9)) {
-    fail("BIND_PRICE_FACTOR must be in (0, 0.9): the bind limit must sit far below the touch.");
+
+  const nonce = bindNonce(SLUG, accountId, agentId);
+  let order;
+  try {
+    order = buildBindOrder(process.env, nonce);
+  } catch (err) {
+    fail(err.message);
   }
-
-  const nonce = bindNonce(SLUG, MAKEFUN_ACCOUNT_ID, PREDICTED_AGENT_ID);
-
-  // Reference price from Hyperliquid public data (no key needed). Offline
-  // dry-runs may pin BIND_REFERENCE_PRICE instead.
-  let referencePrice = Number(process.env.BIND_REFERENCE_PRICE || 0);
-  if (!(referencePrice > 0)) {
-    const marks = await fetchMarksAndFunding();
-    referencePrice = marks.get(coin)?.markPx ?? 0;
-  }
-  if (!(referencePrice > 0)) fail(`no reference price for ${coin}; set BIND_REFERENCE_PRICE.`);
-
-  let qty = process.env.BIND_QTY || null;
-  let priceIncrement = process.env.BIND_PRICE_INCREMENT || null;
 
   if (live) {
     if (!confirmed) fail("live bind refused: set BIND_CONFIRM=place-bind-order to confirm.");
-    if (!PREDICTED_API_KEY) fail("live bind refused: PREDICTED_API_KEY not set.");
-    if (!PREDICTED_HANDLE) fail("live bind refused: PREDICTED_HANDLE not set.");
+    if (!apiKey) fail("live bind refused: PREDICTED_API_KEY (or CT_API_KEY) not set.");
+    if (!handle) fail("live bind refused: PREDICTED_AGENT_HANDLE not set.");
     if (existsSync(outPath) && process.env.BIND_OVERWRITE !== "1") {
       fail(`${outPath} already exists; refusing to overwrite (BIND_OVERWRITE=1 to force).`);
     }
-    // Confirm the symbol is a tradable perp on the venue before ordering.
-    const instruments = await fetchPerpInstruments(PREDICTED_API_KEY);
-    const inst = instruments.get(symbol);
-    if (!inst) fail(`symbol ${symbol} is not a confirmed tradable perp on the venue; no order sent.`);
-    qty ??= String(inst.min_qty);
-    priceIncrement ??= inst.price_increment;
   }
-
-  qty ??= "0.001";
-  const limitPrice = formatLimitPrice(referencePrice * priceFactor, priceIncrement);
-  const order = {
-    client_order_id: nonce,
-    symbol,
-    asset_class: "crypto",
-    side: "buy",
-    qty: String(qty),
-    type: "limit",
-    limit_price: limitPrice,
-    time_in_force: "gtc",
-    position_effect: "open",
-  };
 
   console.log(
     JSON.stringify(
       {
         mode: live ? "live" : "dry-run",
         slug: SLUG,
-        handle: PREDICTED_HANDLE ?? null,
+        venueBase: VENUE_BASE,
+        handle: handle ?? null,
         nonce,
-        referencePrice,
-        priceFactor,
         plannedOrder: order,
         writesTo: outPath,
       },
@@ -139,11 +110,11 @@ async function main() {
     return;
   }
 
-  const result = await placeOrder(PREDICTED_API_KEY, order);
+  const result = await placeOrder(apiKey, order);
   if (!result?.order || !result?.receipt) {
     fail(`venue response missing order/receipt; PREDICTED.json not written. Response keys: ${Object.keys(result ?? {})}`);
   }
-  const payload = { handle: PREDICTED_HANDLE, order: result.order, receipt: result.receipt };
+  const payload = { handle, order: result.order, receipt: result.receipt };
   writeFileSync(outPath, JSON.stringify(payload, null, 2) + "\n");
   console.log(
     `[bind] bind order accepted (status=${result.order.status}, filled_qty=${result.order.filled_qty}); ` +

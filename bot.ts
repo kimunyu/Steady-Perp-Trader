@@ -5,7 +5,8 @@
 //
 // SAFETY MODEL
 // - Default is DRY-RUN: decisions are printed, no order is ever sent.
-// - Live trading requires ALL of: LIVE=1, PREDICTED_API_KEY in env, and
+// - Live trading requires ALL of: LIVE=1, an API key in env
+//   (PREDICTED_API_KEY or the starter alias CT_API_KEY), and
 //   COMMIT8 = first 8 hex chars of the frozen, submitted commit SHA.
 //   The API key is only read from the environment and never logged.
 // - Before any live order, the venue instrument list is fetched with the key
@@ -36,6 +37,7 @@ import {
   liveGuard,
   momentum24h,
   positionExit,
+  predictedApiKey,
   riskGates,
   signal,
   trancheNotional,
@@ -184,7 +186,7 @@ async function sendOrder(state, order, intent) {
   order.client_order_id = clientOrderId(process.env.COMMIT8, state.seq);
   saveState(state); // persist seq BEFORE sending: ids are never reused
   log("order_send", { intent, order });
-  const result = await placeOrder(process.env.PREDICTED_API_KEY, order);
+  const result = await placeOrder(predictedApiKey(process.env), order);
   const filledQty = Number(result?.order?.filled_qty ?? 0);
   if (filledQty > 0) state.fillsTagged += 1;
   saveState(state);
@@ -244,7 +246,7 @@ async function cycle(state) {
   let instruments = null;
 
   if (LIVE) {
-    const apiKey = process.env.PREDICTED_API_KEY;
+    const apiKey = predictedApiKey(process.env);
     instruments = await fetchPerpInstruments(apiKey);
     const whitelist = CONFIG.coins.map((c) => CONFIG.symbolFor(c));
     const unconfirmed = whitelist.filter((s) => !instruments.has(s));
