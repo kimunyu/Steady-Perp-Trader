@@ -18,7 +18,7 @@
 // Local fallback: if /output cannot be created/written (typical on a dev
 // machine), output goes to ./output instead. In the grader /output is used.
 
-import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -57,8 +57,12 @@ console.log("  Bind helper: bind.ts writes PREDICTED.json.");
 console.log("");
 
 if (existsSync(predictedPath)) {
-  const dest = join(outputDir(), "PREDICTED.json");
+  const dir = outputDir();
+  const dest = join(dir, "PREDICTED.json");
   copyFileSync(predictedPath, dest);
+  // The grader reads /output as another user: keep dir and file world-readable.
+  try { chmodSync(dir, 0o755); } catch {}
+  try { chmodSync(dest, 0o644); } catch {}
   console.log(`[main] copied PREDICTED.json -> ${dest}`);
 } else {
   console.log(
